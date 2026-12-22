@@ -1783,12 +1783,21 @@ void Editor::mouse_select(
   const QPoint p_map = map_view->mapFromGlobal(p_global);
   QGraphicsItem* item = map_view->itemAt(p_map);
 
+  // ATRS-1757: a click within this many screen pixels of a lane selects it
+  const double lane_pick_px = 8.0;
+  const QTransform view_transform = map_view->transform();
+  const double view_scale =
+    std::hypot(view_transform.m11(), view_transform.m12());
+  const double lane_pick_radius =
+    view_scale > 0.0 ? lane_pick_px / view_scale : 0.0;
+
   building.levels[level_idx].mouse_select_press(
     p.x(),
     p.y(),
     item,
     rendering_options,
-    e->modifiers());
+    e->modifiers(),
+    lane_pick_radius);
 
   // todo: figure out something smarter than this abomination
   selected_polygon = building.get_selected_polygon(level_idx);

@@ -129,7 +129,8 @@ public:
     const double y,
     QGraphicsItem* graphics_item,
     const RenderingOptions& rendering_options,
-    const Qt::KeyboardModifiers& modifiers);
+    const Qt::KeyboardModifiers& modifiers,
+    const double lane_pick_radius);
 
   struct SelectedItem
   {
@@ -205,6 +206,20 @@ private:
     const Edge& edge,
     const RenderingOptions& rendering_options,
     const std::vector<Graph>& graphs) const;
+
+  void draw_traffic_lane(
+    QGraphicsScene* scene,
+    const Edge& edge,
+    const RenderingOptions& rendering_options,
+    const CoordinateSystem& coordinate_system) const;
+
+  // nearest traffic lane of the graph being edited; lane_idx -1 if none
+  void nearest_traffic_lane(
+    const double x,
+    const double y,
+    const RenderingOptions& rendering_options,
+    int& lane_idx,
+    double& lane_dist) const;
 
   void draw_wall(QGraphicsScene* scene, const Edge& edge) const;
   void draw_meas(QGraphicsScene* scene, const Edge& edge) const;

@@ -33,6 +33,32 @@
 using std::string;
 using std::vector;
 
+namespace {
+
+// Traffic lane style (ATRS-1757). Positions are in scene units; these sizes
+// are in screen pixels, so a lane looks the same at any zoom.
+constexpr double LANE_LINE_PX = 3.0;    // line width
+constexpr double LANE_ARROW_PX = 14.0;  // one-way head length, tip to base
+constexpr double LANE_ARROW_HALF_W_PX = 6.0;  // head half width
+constexpr double LANE_ARROW_GAP_PX = 2.0;  // two-way: half gap between heads
+
+// Distance from point (px, py) to the segment (ax, ay)-(bx, by).
+double distance_to_segment(
+  const double px, const double py,
+  const double ax, const double ay,
+  const double bx, const double by)
+{
+  const double dx = bx - ax;
+  const double dy = by - ay;
+  const double len2 = dx * dx + dy * dy;
+  double t = 0.0;
+  if (len2 > 0.0)
+    t = std::clamp(((px - ax) * dx + (py - ay) * dy) / len2, 0.0, 1.0);
+  return std::hypot(px - (ax + t * dx), py - (ay + t * dy));
+}
+
+}  // namespace
+
 
 Level::Level()
 {
@@ -790,6 +816,185 @@ void Level::draw_lane(
   }
 }
 
+// ATRS-1757: a traffic lane is a thin line (black on the graph being edited,
+// grey on the other graphs, red when selected) with one arrow at its
+// midpoint: one head on a one-way lane, a head at each end on a two-way lane.
+// The line and the arrow are sized in screen pixels. The lane's width is
+// still kept in the file but no longer drawn: a band as wide as the lane
+// buries every other lane at a busy waypoint. Human lanes (crowd simulation)
+// are still drawn by draw_lane().
+void Level::draw_traffic_lane(
+  QGraphicsScene* scene,
+  const Edge& edge,
+  const RenderingOptions& opts,
+  const CoordinateSystem& coordinate_system) const
+{
+  const int graph_idx = edge.get_graph_idx();
+  if (graph_idx >= 0 &&
+    graph_idx < static_cast<int>(opts.show_building_lanes.size()) &&
+    !opts.show_building_lanes[graph_idx])
+    return;// don't render this lane
+
+  const auto& v_start = vertices[edge.start_idx];
+  const auto& v_end = vertices[edge.end_idx];
+  const double dx = v_end.x - v_start.x;
+  const double dy = v_end.y - v_start.y;
+  const double len = std::sqrt(dx*dx + dy*dy);
+
+  const bool active = (graph_idx == opts.active_traffic_map_idx);
+  QColor color = active ? QColor(0, 0, 0) : QColor(150, 150, 150);
+  if (edge.selected)
+    color = QColor(220, 0, 0);
+
+  // other graphs at 1..10 as before; the graph being edited above them, the
+  // selection above that; vertices stay on top at 20
+  const double z = edge.selected ? 12.0 : (active ? 11.0 : graph_idx + 1.0);
+
+  QPen line_pen(color);
+  line_pen.setWidthF(LANE_LINE_PX);
+  line_pen.setCosmetic(true);  // width in screen pixels
+  line_pen.setCapStyle(Qt::FlatCap);
+  QGraphicsLineItem* lane_item = scene->addLine(
+    v_start.x, v_start.y,
+    v_end.x, v_end.y,
+    line_pen);
+  lane_item->setZValue(z);
+
+  if (len <= 0.0)
+    return;
+  const double norm_x = dx / len;
+  const double norm_y = dy / len;
+
+  // The arrow ignores the view's transform, so it is drawn in screen pixels
+  // along screen axes. Rotate it to the lane's direction as seen on screen:
+  // the view flips y unless the map uses reference-image coordinates.
+  const double screen_y_sign = coordinate_system.is_y_flipped() ? 1.0 : -1.0;
+  const double screen_angle_deg =
+    std::atan2(screen_y_sign * dy, dx) * 180.0 / M_PI;
+
+  // arrow pointing along +x, centred on the origin
+  const double l = LANE_ARROW_PX;
+  const double w = LANE_ARROW_HALF_W_PX;
+  QPainterPath arrow;
+  if (edge.is_bidirectional())
+  {
+    // two heads base to base, pointing away from each other
+    const double g = LANE_ARROW_GAP_PX;
+    const double tip = g + 0.85 * l;
+    arrow.moveTo(tip, 0.0);
+    arrow.lineTo(g, w);
+    arrow.lineTo(g, -w);
+    arrow.closeSubpath();
+    arrow.moveTo(-tip, 0.0);
+    arrow.lineTo(-g, w);
+    arrow.lineTo(-g, -w);
+    arrow.closeSubpath();
+  }
+  else
+  {
+    arrow.moveTo(0.6 * l, 0.0);
+    arrow.lineTo(-0.4 * l, w);
+    arrow.lineTo(-0.4 * l, -w);
+    arrow.closeSubpath();
+  }
+  // a thin white outline keeps the arrow readable where lanes cross
+  QPen arrow_outline(Qt::white);
+  arrow_outline.setWidthF(1.0);
+  arrow_outline.setCosmetic(true);
+  QGraphicsPathItem* arrow_item =
+    scene->addPath(arrow, arrow_outline, QBrush(color));
+  arrow_item->setFlag(QGraphicsItem::ItemIgnoresTransformations);
+  arrow_item->setPos(
+    (v_start.x + v_end.x) / 2.0,
+    (v_start.y + v_end.y) / 2.0);
+  arrow_item->setRotation(screen_angle_deg);
+  arrow_item->setZValue(z + 0.5);
+
+  // draw the orientation icon, if specified, 30% of the way down the lane so
+  // it does not cover the direction arrow at the midpoint
+  auto orientation_it = edge.params.find("orientation");
+  if (orientation_it != edge.params.end())
+  {
+    const double mx = v_start.x + 0.3 * dx;
+    const double my = v_start.y + 0.3 * dy;
+    const double yaw = std::atan2(norm_y, norm_x);
+
+    // robot-box half-dimensions in meters
+    const double rw = 0.4 / drawing_meters_per_pixel;
+    const double rl = 0.5 / drawing_meters_per_pixel;
+
+    const double flx = mx + rl * std::cos(yaw) - rw * std::sin(yaw);
+    const double fly = my + rl * std::sin(yaw) + rw * std::cos(yaw);
+    const double frx = mx + rl * std::cos(yaw) + rw * std::sin(yaw);
+    const double fry = my + rl * std::sin(yaw) - rw * std::cos(yaw);
+    const double blx = mx - rl * std::cos(yaw) - rw * std::sin(yaw);
+    const double bly = my - rl * std::sin(yaw) + rw * std::cos(yaw);
+    const double brx = mx - rl * std::cos(yaw) + rw * std::sin(yaw);
+    const double bry = my - rl * std::sin(yaw) - rw * std::cos(yaw);
+
+    QPainterPath pp;
+    pp.moveTo(QPointF(flx, fly));
+    pp.lineTo(QPointF(frx, fry));
+    pp.lineTo(QPointF(brx, bry));
+    pp.lineTo(QPointF(blx, bly));
+    pp.lineTo(QPointF(flx, fly));
+    pp.moveTo(QPointF(mx, my));
+
+    double heading_sign = 0.0;
+    if (orientation_it->second.value_string == "forward")
+      heading_sign = 1.0;
+    else if (orientation_it->second.value_string == "backward")
+      heading_sign = -1.0;
+
+    if (heading_sign != 0.0)
+    {
+      const double hix =
+        mx + heading_sign * std::cos(yaw) / drawing_meters_per_pixel;
+      const double hiy =
+        my + heading_sign * std::sin(yaw) / drawing_meters_per_pixel;
+      pp.lineTo(QPointF(hix, hiy));
+      QPen orientation_pen(color, 2.0);
+      orientation_pen.setCosmetic(true);
+      QGraphicsPathItem* pi = scene->addPath(pp, orientation_pen);
+      pi->setZValue(z + 0.6);
+    }
+  }
+}
+
+void Level::nearest_traffic_lane(
+  const double x,
+  const double y,
+  const RenderingOptions& opts,
+  int& lane_idx,
+  double& lane_dist) const
+{
+  lane_idx = -1;
+  lane_dist = 1e100;
+  for (std::size_t i = 0; i < edges.size(); i++)
+  {
+    const Edge& edge = edges[i];
+    if (edge.type != Edge::LANE)
+      continue;
+    // only the graph being edited, as in set_selected_line_item()
+    if (edge.get_graph_idx() != opts.active_traffic_map_idx)
+      continue;
+    const int graph_idx = edge.get_graph_idx();
+    if (graph_idx >= 0 &&
+      graph_idx < static_cast<int>(opts.show_building_lanes.size()) &&
+      !opts.show_building_lanes[graph_idx])
+      continue;// hidden
+
+    const auto& a = vertices[edge.start_idx];
+    const auto& b = vertices[edge.end_idx];
+    const double d = distance_to_segment(x, y, a.x, a.y, b.x, b.y);
+    if (d < lane_dist)
+    {
+      lane_dist = d;
+      lane_idx = static_cast<int>(i);
+    }
+  }
+}
+
 void Level::draw_wall(QGraphicsScene* scene, const Edge& edge) const
 {
   const auto& v_start = vertices[edge.start_idx];
@@ -1152,7 +1357,7 @@ void Level::draw(
     switch (edge.type)
     {
       case Edge::LANE:
-        draw_lane(scene, edge, rendering_options, graphs);
+        draw_traffic_lane(scene, edge, rendering_options, coordinate_system);
         break;
       case Edge::WALL:
         draw_wall(scene, edge);
@@ -1847,7 +2052,8 @@ void Level::mouse_select_press(
   const double y,
   QGraphicsItem* graphics_item,
   const RenderingOptions& rendering_options,
-  const Qt::KeyboardModifiers& modifiers)
+  const Qt::KeyboardModifiers& modifiers,
+  const double lane_pick_radius)
 {
   printf("Level::mouse_select_press(%.3f, %.3f)\n", x, y);
 
@@ -1863,6 +2069,13 @@ void Level::mouse_select_press(
 
   // todo: use QGraphics stuff to see if we clicked a model pixmap...
   const double model_dist_thresh = 0.5 / drawing_meters_per_pixel;
+
+  // ATRS-1757: lanes are thin lines now, so pick the nearest lane of the
+  // graph being edited by distance, instead of requiring the click to land
+  // on the drawn line. lane_pick_radius is in scene units.
+  int lane_idx = -1;
+  double lane_dist = 1e100;
+  nearest_traffic_lane(x, y, rendering_options, lane_idx, lane_dist);
 
   if (rendering_options.show_models &&
     ni.model_idx >= 0 &&
@@ -1890,6 +2103,8 @@ void Level::mouse_select_press(
   }
   else if (ni.fiducial_idx >= 0 && ni.fiducial_dist < 10.0)
     fiducials[ni.fiducial_idx].selected = true;
+  else if (lane_idx >= 0 && lane_dist < lane_pick_radius)
+    edges[lane_idx].selected = true;
   else
   {
     // use the QGraphics stuff to see if it's an edge segment or polygon
